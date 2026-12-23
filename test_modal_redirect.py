@@ -1,4 +1,7 @@
+import asyncio
 import io
+import json
+import threading
 from pathlib import Path
 from unittest.mock import MagicMock
 
@@ -591,6 +594,79 @@ async def test_page_cache():
         assert (
             modal_redirect.page_cache["https://idvork.in/manager-book"][0] == mock_html
         )
+
+
+@pytest.fixture
+def blog(monkeypatch):
+    """Serves the same page for every blog address; records what was fetched."""
+    fetched = []
+
+    def fake_get(url, **kwargs):
+        fetched.append(url)
+        page = MagicMock()
+        page.text = '<meta property="og:image" content="/images/a.png"><p>Hi</p>'
+        return page
+
+    modal_redirect.page_cache.clear()
+    monkeypatch.setattr(modal_redirect.requests, "get", fake_get)
+    yield fetched
+    modal_redirect.page_cache.clear()
+
+
+def test_page_cache_ignores_query(blog):
+    for i in range(3):
+        modal_redirect.fetch_cached_html(f"https://idvork.in/manager-book?x={i}")
+    assert blog == ["https://idvork.in/manager-book"]
+    assert list(modal_redirect.page_cache) == ["https://idvork.in/manager-book"]
+
+
+def test_page_cache_has_a_limit(blog):
+    limit = modal_redirect.CACHE_MAX_PAGES
+    for i in range(limit + 5):
+        modal_redirect.fetch_cached_html(f"https://idvork.in/page-{i}")
+    assert len(modal_redirect.page_cache) == limit
+    assert "https://idvork.in/page-0" not in modal_redirect.page_cache
+    assert f"https://idvork.in/page-{limit + 4}" in modal_redirect.page_cache
+
+
+def test_preview_image_uses_the_page_cache(blog):
+    preview = modal_redirect.get_link_preview("timeoff", None)
+    assert preview.image == "https://idvork.in/images/a.png"
+    assert blog == ["https://idvork.in/timeoff"]
+
+
+@pytest.mark.asyncio
+async def test_slow_blog_does_not_block_other_requests(blog, monkeypatch):
+    """Two requests must be waiting on the blog at the same time."""
+    both_waiting = threading.Barrier(2, timeout=5)
+    fake_get = modal_redirect.requests.get
+
+    def slow_get(url, **kwargs):
+        both_waiting.wait()
+        return fake_get(url, **kwargs)
+
+    monkeypatch.setattr(modal_redirect.requests, "get", slow_get)
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=web_app), base_url="http://test"
+    ) as client:
+        await asyncio.gather(
+            client.get("/preview_text/page-a/x"), client.get("/preview_text/page-b/x")
+        )
+    assert not both_waiting.broken
+
+
+def test_legacy_redirect_escapes_request_values(blog, monkeypatch):
+    from Redirect import shared
+
+    monkeypatch.setattr(shared.requests, "get", modal_redirect.requests.get)
+    value = '</script><b>"x"</b>'
+    html = shared.get_html_for_redirect("page", value)
+
+    soup = BeautifulSoup(html, "html.parser")
+    assert soup.find("b") is None
+    assert len(soup.find_all("script")) == 1
+    target = soup.find("script").string.split("href = ")[1].strip().rstrip(";")
+    assert json.loads(target) == f"https://idvork.in/page#{value}"
 
 
 # --- The Den: strips, videos and the page itself ---
