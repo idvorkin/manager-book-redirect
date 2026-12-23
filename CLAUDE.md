@@ -34,7 +34,9 @@ Linting/formatting runs via pre-commit (ruff for Python, biome for JSON, prettie
 
 ### Key flow in `modal_redirect.py`:
 
-- `GET /{page}/{anchor}` → `generate_title()` → `get_html_for_redirect_simple()` → HTML with og:tags + JS redirect
+- `GET /{page}/{anchor}` → `get_link_preview()` → `get_html_for_redirect_simple()` → HTML with og:tags + JS redirect
+- `get_link_preview()` decides title, text and image; the `/preview` page uses it too
+- The Den (`the-den#strip-N`, `the-den#play-N`) is a special case in `get_den_preview()`: its anchors sit on figures and videos, not headings. Its `og:image` is a card drawn by `GET /den-card/{name}`, using `fonts/` (copied into the Modal image)
 - `GET /preview_text/{page}/{anchor}` → returns scraped preview text as JSON or plain text
 - Title generation fetches the actual heading text from `idvork.in` via `get_heading_text_from_url()`, falling back to URL-based title (`humanize_url_part()`) on failure
 - Page HTML is cached in-memory for 15 minutes (`page_cache` dict)

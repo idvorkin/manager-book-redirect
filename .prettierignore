@@ -4,3 +4,6 @@
 # Unignore Markdown and HTML files
 !**/*.md
 !**/*.html
+
+# Saved from the live page; tests need it as served
+testdata/
