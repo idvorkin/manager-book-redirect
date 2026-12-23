@@ -1,9 +1,17 @@
+import io
+from pathlib import Path
+from unittest.mock import MagicMock
+
 import httpx
 import pytest
+import requests
 from bs4 import BeautifulSoup  # For parsing HTML and checking tags
+from fastapi import Request
+from PIL import Image
 
 # Assuming modal_redirect.py is in the same directory or accessible in PYTHONPATH
 # and web_app is the FastAPI instance.
+import modal_redirect
 from modal_redirect import web_app
 
 
@@ -583,3 +591,208 @@ async def test_page_cache():
         assert (
             modal_redirect.page_cache["https://idvork.in/manager-book"][0] == mock_html
         )
+
+
+# --- The Den: strips, videos and the page itself ---
+
+DEN_HTML = (Path(__file__).parent / "testdata" / "the-den.html").read_text()
+DEN_INTRO = "The Den is my weekly four-panel strip about running an AI staff"
+
+
+def png_bytes(size=(1600, 1600), colour=(200, 40, 40), margin=0):
+    image = Image.new("RGB", size, modal_redirect.CARD_CREAM)
+    inner = (size[0] - 2 * margin, size[1] - 2 * margin)
+    image.paste(Image.new("RGB", inner, colour), (margin, margin))
+    out = io.BytesIO()
+    image.save(out, "PNG")
+    return out.getvalue()
+
+
+@pytest.fixture
+def den_site(monkeypatch):
+    """A fake idvork.in: the saved Den page, plus a picture for every image URL."""
+    modal_redirect.page_cache.clear()
+    modal_redirect.render_den_card.cache_clear()
+    site = {"html": DEN_HTML, "image": png_bytes(), "fetched": []}
+
+    def fake_get(url, **kwargs):
+        site["fetched"].append(url)
+        response = MagicMock()
+        response.__enter__.return_value = response
+        body = site["image"] if "/images/" in url else site["html"]
+        if body is None:
+            raise requests.ConnectionError("site down")
+        if isinstance(body, bytes):
+            response.iter_content.return_value = [body]
+        else:
+            response.text = body
+        return response
+
+    monkeypatch.setattr(modal_redirect.requests, "get", fake_get)
+    yield site
+    modal_redirect.page_cache.clear()
+    modal_redirect.render_den_card.cache_clear()
+
+
+async def get(path, **kwargs):
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=web_app), base_url="http://test"
+    ) as client:
+        return await client.get(path, **kwargs)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "link, title, description, card",
+    [
+        (
+            "the-den",
+            "The Den — where Igor works with the AI",
+            DEN_INTRO,
+            "page-29",
+        ),
+        (
+            "the-den#strip-28",
+            "The Den #28 — One Moment",
+            "Igor is happy. Larry would like to see the numbers.",
+            "strip-28",
+        ),
+        (
+            "the-den#play-28",
+            "The Den #28 — One Moment",
+            "Igor is happy. Larry would like to see the numbers.",
+            "play-28",
+        ),
+        ("the-den#play-27", "The Den #27 — I Am Now", "Igor asks for an", "play-27"),
+        # The share link on a strip's own heading
+        ("the-den#28--one-moment", "The Den #28 — One Moment", "Igor is", "strip-28"),
+        # Strip 29 has no video
+        ("the-den#play-29", "The Den #29 — Results", "Igor gets his", "strip-29"),
+        # Unknown numbers get the page
+        ("the-den#strip-999", "The Den — where Igor", DEN_INTRO, "page-29"),
+        ("the-den#play-999", "The Den — where Igor", DEN_INTRO, "page-29"),
+    ],
+)
+async def test_den_link_previews(den_site, link, title, description, card):
+    response = await get("/", params={"path": link})
+    html = response.text
+    assert get_meta_og_content(html, "og:title").startswith(title)
+    assert get_meta_og_content(html, "og:description").startswith(description)
+    assert get_meta_og_content(html, "og:image") == f"http://test/den-card/{card}.jpg"
+    assert get_meta_og_content(html, "og:image:width") == "1200"
+    assert get_redirect_url(html).rstrip("#") == f"https://idvork.in/{link}"
+
+    # The /preview page and the text endpoint must agree with the real thing.
+    preview = await get("/preview/", params={"path": link})
+    assert f"http://test/den-card/{card}.jpg" in preview.text
+    text = await get("/preview_text/", params={"path": link})
+    assert text.json()["preview"].startswith(description)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("alias", ["den", "cartoons", "den-viewer"])
+async def test_den_aliases_keep_the_anchor(den_site, alias):
+    """idvork.in/den redirects without its #anchor, so link straight to the-den."""
+    html = (await get(f"/{alias}/strip-28")).text
+    assert get_meta_og_content(html, "og:title") == "The Den #28 — One Moment"
+    assert get_redirect_url(html) == "https://idvork.in/the-den#strip-28"
+
+
+def test_den_legacy_html_builder(den_site):
+    html = modal_redirect.get_html_for_redirect("den", "play-28")
+    assert get_meta_og_content(html, "og:title") == "The Den #28 — One Moment"
+    assert get_meta_og_content(html, "og:image") == (
+        f"{modal_redirect.PUBLIC_BASE_URL}/den-card/play-28.jpg"
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("name", ["strip-28", "play-27", "page-29"])
+@pytest.mark.parametrize("size", [(1600, 1600), (1280, 720), (300, 900)])
+async def test_den_card_is_a_1200x630_jpeg(den_site, name, size):
+    den_site["image"] = png_bytes(size)
+    response = await get(f"/den-card/{name}.jpg")
+    assert response.status_code == 200
+    assert response.headers["content-type"] == "image/jpeg"
+    card = Image.open(io.BytesIO(response.content))
+    assert (card.format, card.size) == ("JPEG", (1200, 630))
+
+
+@pytest.mark.asyncio
+async def test_den_card_uses_poster_for_video(den_site):
+    await get("/den-card/play-27.jpg")
+    assert den_site["fetched"][-1] == (
+        "https://idvork.in/images/den/den-027-video-poster.webp"
+    )
+    await get("/den-card/strip-27.jpg")
+    assert den_site["fetched"][-1] == "https://idvork.in/images/den/den-027.webp"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("image", [None, b"not an image", b"x" * (9 * 1024 * 1024)])
+async def test_den_card_falls_back_to_plain_image(den_site, image):
+    den_site["image"] = image
+    response = await get("/den-card/strip-28.jpg")
+    assert response.status_code == 302
+    assert response.headers["location"] == "https://idvork.in/images/den/den-028.webp"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("html", [None, "<html><body>redesigned</body></html>"])
+async def test_den_still_redirects_when_page_is_unreadable(den_site, html):
+    den_site["html"] = html
+    response = await get("/", params={"path": "the-den#strip-28"})
+    assert response.status_code == 200
+    assert get_redirect_url(response.text) == "https://idvork.in/the-den#strip-28"
+    assert get_meta_og_content(response.text, "og:image")
+    card = await get("/den-card/strip-28.jpg")
+    assert card.headers["location"] == modal_redirect.DEFAULT_PREVIEW_IMAGE
+
+
+def test_den_images_only_come_from_the_blog(den_site):
+    with pytest.raises(ValueError):
+        modal_redirect.fetch_den_image("https://example.com/images/x.webp")
+    assert den_site["fetched"] == []
+
+
+def test_trim_margin_keeps_all_of_the_art():
+    art = Image.open(io.BytesIO(png_bytes((400, 400), margin=50)))
+    assert modal_redirect.trim_margin(art).size == (300, 300)
+    dark = Image.new("RGB", (400, 400), (3, 1, 0))
+    assert modal_redirect.trim_margin(dark).size == (400, 400)
+
+
+@pytest.mark.asyncio
+async def test_quotes_and_markup_are_escaped(den_site):
+    den_site["html"] = DEN_HTML.replace(
+        "Igor is happy.", "&quot;Happy&quot; &lt;script&gt;alert(1)&lt;/script&gt;"
+    )
+    html = (await get("/the-den/strip-28")).text
+    assert get_meta_og_content(html, "og:description").startswith(
+        '"Happy" <script>alert(1)</script>'
+    )
+    preview = (await get("/preview/the-den/strip-28")).text
+    assert "<script>alert(1)" not in html + preview
+
+    hostile = '/page/"></script><script>alert(1)'
+    assert "<script>alert(1)" not in (await get(hostile)).text
+
+
+@pytest.mark.parametrize(
+    "host, expected",
+    [
+        ("me--app.modal.run", "https://me--app.modal.run"),
+        ("127.0.0.1:8000", "http://127.0.0.1:8000"),
+        ("evil.example.com", modal_redirect.PUBLIC_BASE_URL),
+    ],
+)
+def test_public_base_url(host, expected):
+    request = Request(
+        {
+            "type": "http",
+            "scheme": "http",
+            "path": "/",
+            "headers": [(b"host", host.encode())],
+        }
+    )
+    assert modal_redirect.public_base_url(request) == expected

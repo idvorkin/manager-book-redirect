@@ -1,16 +1,30 @@
 #!python3
+import html as html_lib
+import io
+import json
+import re
 import urllib.parse
+from dataclasses import dataclass
 from datetime import datetime, timedelta
+from functools import lru_cache
+from pathlib import Path
 
 # import asyncio
-from typing import Dict, Optional, Tuple
+from typing import Dict, List, Optional, Tuple
 
 import requests
-from bs4 import BeautifulSoup
+from bs4 import BeautifulSoup, Tag
 from fastapi import FastAPI, Request
-from fastapi.responses import HTMLResponse, PlainTextResponse
+from fastapi.responses import (
+    HTMLResponse,
+    PlainTextResponse,
+    RedirectResponse,
+    Response,
+)
 from icecream import ic
-from modal import App, Image, asgi_app
+from modal import App, asgi_app
+from modal import Image as ModalImage
+from PIL import Image, ImageChops, ImageDraw, ImageFont
 
 # Constants
 DEFAULT_PREVIEW_MAX_CHARS = 400
@@ -18,6 +32,14 @@ DEFAULT_PREVIEW_IMAGE = "https://github.com/idvorkin/blob/raw/master/idvorkin-bu
 ALLOWED_DOMAINS = ["idvork.in", "www.idvork.in"]
 REQUEST_TIMEOUT = 5
 CACHE_TTL_MINUTES = 15  # Cache pages for 15 minutes
+PUBLIC_BASE_URL = "https://idvorkin--igor-blog-fastapi-app.modal.run"
+
+# The Den (https://idvork.in/the-den), the comic page. See "The Den" below.
+DEN_PAGE = "the-den"
+DEN_URL = f"https://idvork.in/{DEN_PAGE}"
+DEN_ALIASES = [DEN_PAGE, "den", "cartoons", "den-viewer"]
+DEN_MAX_IMAGE_BYTES = 8 * 1024 * 1024
+DEN_MAX_IMAGE_PIXELS = 25_000_000
 
 # Cache for webpage HTML: key = url, value = (html_content, expiry_time)
 page_cache: Dict[str, Tuple[str, datetime]] = {}
@@ -332,25 +354,406 @@ def generate_title(page, anchor):
         return hup(page)
 
 
-def get_html_for_redirect_simple(title, page, anchor):
-    """Simplified HTML generation without legacy remapping"""
-    # Always fetch preview text for description
-    description = "Description Ignored"
-    preview_text = get_preview_text_from_url(f"https://idvork.in/{page}", anchor)
-    if preview_text:
-        description = preview_text
+@dataclass(frozen=True)
+class LinkPreview:
+    """What a chat app shows for a link. Raw text: escape it when writing HTML."""
 
-    # Use section-specific image if available, otherwise page-level og:image
-    section_image = get_section_image_from_url(f"https://idvork.in/{page}", anchor)
-    preview_image = (
-        section_image
-        if section_image
-        else get_preview_image_from_url(f"https://idvork.in/{page}")
+    title: str
+    description: str
+    image: str
+    image_source: str
+    is_card: bool = False  # image is a 1200x630 card from /den-card
+
+
+# --- The Den -----------------------------------------------------------------
+#
+# The Den is a page of comic strips. Its links end in #strip-N (a <figure>) or
+# #play-N (a <video>), not in heading ids, so the heading-based code above can't
+# preview them. Everything is read from the live page, so a new strip needs no
+# deploy. Strips are square and chat apps crop to about 1.91:1, which cuts off
+# speech bubbles, so og:image points at a card this service draws: /den-card.
+
+CARD_SIZE = (1200, 630)
+CARD_CREAM = (247, 240, 212)  # the strips' own gutter colour
+CARD_BROWN = (62, 36, 20)
+CARD_BROWN_SOFT = (112, 74, 46)
+FONT_PATH = Path(__file__).parent / "fonts" / "PatrickHandSC-Regular.ttf"
+
+
+@dataclass(frozen=True)
+class DenItem:
+    """A strip, or the video of a strip."""
+
+    num: int
+    name: str  # "One Moment"
+    title: str  # "The Den #28 — One Moment"
+    blurb: str
+    image: str
+    is_video: bool = False
+
+
+@dataclass(frozen=True)
+class DenPage:
+    title: str
+    description: str
+    newest: DenItem
+    items: Dict[str, DenItem]  # by anchor: strip-28, play-28, 28--one-moment
+
+
+def canonical_page(page: str) -> str:
+    """Map the Den's old addresses to the-den. They redirect there, but drop the #anchor."""
+    return DEN_PAGE if page.strip("/") in DEN_ALIASES else page
+
+
+def squash(text: str) -> str:
+    return " ".join(text.split())
+
+
+def attr(tag: Tag, name: str) -> str:
+    return squash(str(tag.get(name) or ""))
+
+
+@lru_cache(maxsize=2)
+def parse_den(html: str) -> Optional[DenPage]:
+    """Read the strips and videos out of the Den page (blog: _includes/den_strip.html)."""
+    soup = BeautifulSoup(html, "html.parser")
+    items: Dict[str, DenItem] = {}
+    strips: List[DenItem] = []
+    for figure in soup.find_all("figure", id=re.compile(r"^strip-\d+$")):
+        img = figure.find("img", src=True)
+        if not img:
+            continue
+        num = int(attr(figure, "id").removeprefix("strip-"))
+
+        # The heading and the optional blurb sit just above the figure.
+        heading, blurb = None, ""
+        for above in figure.find_previous_siblings():
+            if above.name == "h2":
+                heading = above
+                break
+            if "den-strip__blurb" not in str(above.get("class")):
+                break
+            blurb = squash(above.get_text())
+        heading_text = squash(heading.get_text()) if heading else ""
+        name = re.sub(r"^#\d+\s*[—–-]\s*", "", heading_text)
+        strip = DenItem(
+            num=num,
+            name=name or f"Strip #{num}",
+            title=f"The Den #{num} — {name}" if name else f"The Den #{num}",
+            blurb=blurb,
+            image=_resolve_image_url(attr(img, "src"), DEN_URL),
+        )
+        strips.append(strip)
+        items[f"strip-{num}"] = strip
+        if heading and heading.get("id"):
+            items[attr(heading, "id")] = strip  # the heading's own share link
+
+        video = figure.find("video", id=f"play-{num}")
+        if video:
+            items[f"play-{num}"] = DenItem(
+                num=num,
+                name=strip.name,
+                title=attr(video, "data-den-title") or strip.title,
+                blurb=attr(video, "data-den-blurb") or blurb,
+                image=_resolve_image_url(
+                    attr(video, "poster") or attr(img, "src"), DEN_URL
+                ),
+                is_video=True,
+            )
+        else:
+            items[f"play-{num}"] = strip
+
+    if not strips:
+        return None
+
+    def meta(prop: str) -> str:
+        tag = soup.find("meta", property=prop)
+        return attr(tag, "content") if tag else ""
+
+    return DenPage(
+        title=meta("og:title") or "The Den",
+        description=meta("og:description"),
+        newest=max(strips, key=lambda strip: strip.num),
+        items=items,
     )
 
+
+def load_den() -> Optional[DenPage]:
+    html = fetch_cached_html(DEN_URL)
+    return parse_den(html) if html else None
+
+
+def get_den_preview(
+    page: str, anchor: Optional[str], base_url: str
+) -> Optional[LinkPreview]:
+    """Preview for a Den link, or None to use the ordinary page preview."""
+    if page != DEN_PAGE:
+        return None
+    try:
+        den = load_den()
+        if not den:
+            return None
+        item = den.items.get(anchor or "")
+        if item:
+            return LinkPreview(
+                title=item.title,
+                description=item.blurb or den.description,
+                image=f"{base_url}/den-card/{'play' if item.is_video else 'strip'}-{item.num}.jpg",
+                image_source="Den video card" if item.is_video else "Den strip card",
+                is_card=True,
+            )
+        if anchor and not re.match(r"^(strip|play)-", anchor):
+            return None  # some other heading on the page
+        return LinkPreview(
+            title=den.title,
+            description=den.description,
+            image=f"{base_url}/den-card/page-{den.newest.num}.jpg",
+            image_source="Den page card (newest strip)",
+            is_card=True,
+        )
+    except Exception as e:
+        ic(f"Error previewing Den link #{anchor}: {e}")
+        return None
+
+
+def fetch_den_image(url: str) -> Image.Image:
+    """Download a strip or poster from idvork.in, refusing anything oversized."""
+    if not validate_url(url):
+        raise ValueError(f"not a blog image: {url}")
+    with requests.get(
+        url, timeout=REQUEST_TIMEOUT, stream=True, allow_redirects=False
+    ) as r:
+        r.raise_for_status()
+        data = b""
+        for chunk in r.iter_content(64 * 1024):
+            data += chunk
+            if len(data) > DEN_MAX_IMAGE_BYTES:
+                raise ValueError(f"image too big: {url}")
+    art = Image.open(io.BytesIO(data), formats=["WEBP", "PNG", "JPEG"])
+    if art.width * art.height > DEN_MAX_IMAGE_PIXELS:
+        raise ValueError(f"image has too many pixels: {url}")
+    return art.convert("RGB")
+
+
+def trim_margin(art: Image.Image) -> Image.Image:
+    """Cut the blank cream or white margin around the art, never the art itself."""
+    corner = tuple(art.crop((2, 2, 3, 3)).tobytes())  # one RGB pixel
+    if min(corner) < 200:
+        return art  # dark corner: the picture runs to the edge
+    blank = Image.new("RGB", art.size, corner)
+    diff = ImageChops.difference(art, blank).convert("L")
+    box = diff.point(lambda value: 255 if value > 40 else 0).getbbox()
+    return art.crop(box) if box else art
+
+
+def wrap_text(
+    text: str, font: ImageFont.FreeTypeFont, width: int, max_lines: int
+) -> Tuple[List[str], bool]:
+    """Wrap text to width. Returns the lines, and whether all of it fit."""
+    lines: List[str] = []
+    for word in text.split():
+        if lines and font.getlength(f"{lines[-1]} {word}") <= width:
+            lines[-1] = f"{lines[-1]} {word}"
+        else:
+            lines.append(word)
+    fits = len(lines) <= max_lines and all(font.getlength(x) <= width for x in lines)
+    if len(lines) > max_lines:
+        lines = lines[:max_lines]
+        lines[-1] += "…"
+    for i, line in enumerate(lines):
+        while len(line) > 1 and font.getlength(line) > width:
+            line = line.rstrip("…")[:-1] + "…"
+        lines[i] = line
+    return lines, fits
+
+
+def fit_text(
+    text: str, width: int, max_lines: int, sizes: range
+) -> Tuple[List[str], ImageFont.FreeTypeFont]:
+    """Wrap text at the largest size that fits, or shorten it at the smallest."""
+    for size in sizes:
+        font = ImageFont.truetype(str(FONT_PATH), size)
+        lines, fits = wrap_text(text, font, width, max_lines)
+        if fits:
+            break
+    return lines, font
+
+
+def smooth_mask(size: Tuple[int, int], shape: str, radius: int = 0) -> Image.Image:
+    """An ellipse or rounded box, drawn at 4x and shrunk: Pillow's own edges are jagged."""
+    big = (size[0] * 4, size[1] * 4)
+    mask = Image.new("L", big, 0)
+    box = (0, 0, big[0] - 1, big[1] - 1)
+    if shape == "ellipse":
+        ImageDraw.Draw(mask).ellipse(box, fill=255)
+    else:
+        ImageDraw.Draw(mask).rounded_rectangle(box, radius * 4, fill=255)
+    return mask.resize(size, Image.Resampling.LANCZOS)
+
+
+def draw_play_mark(card: Image.Image, center: Tuple[int, int], size: int) -> None:
+    """A cream disc with a brown ring and triangle."""
+    for diameter, colour in ((size, CARD_BROWN), (size - size // 8, CARD_CREAM)):
+        corner = (center[0] - diameter // 2, center[1] - diameter // 2)
+        card.paste(colour, corner, smooth_mask((diameter, diameter), "ellipse"))
+    triangle = Image.new("L", (size * 4, size * 4), 0)
+    # Nudged right: a triangle centred by its box looks off to the left.
+    points = [
+        (size * x // 25, size * y // 25) for x, y in ((38, 28), (38, 72), (74, 50))
+    ]
+    ImageDraw.Draw(triangle).polygon(points, fill=255)
+    triangle = triangle.resize((size, size), Image.Resampling.LANCZOS)
+    card.paste(CARD_BROWN, (center[0] - size // 2, center[1] - size // 2), triangle)
+
+
+# ponytail: a picture redrawn under the same file name keeps its old card until
+# the container restarts. Key on the image's ETag if that ever matters.
+@lru_cache(maxsize=64)
+def render_den_card(item: DenItem, is_page: bool = False) -> bytes:
+    """Draw the card: the whole picture on the left, what it is on the right."""
+    card = Image.new("RGB", CARD_SIZE, CARD_CREAM)
+    draw = ImageDraw.Draw(card)
+    width, height = CARD_SIZE
+    pad = 18
+
+    art = trim_margin(fetch_den_image(item.image))
+    scale = min(700 / art.width, (height - 2 * pad) / art.height)
+    art = art.resize(
+        (max(1, round(art.width * scale)), max(1, round(art.height * scale))),
+        Image.Resampling.LANCZOS,
+    )
+    art_top = (height - art.height) // 2
+    card.paste(art, (pad, art_top))
+    if item.is_video:
+        # Below the middle, where it covers boots and rug, not faces and balloons.
+        center = (pad + art.width // 2, art_top + round(art.height * 0.76))
+        draw_play_mark(card, center, 156)
+
+    left = pad + art.width + 40
+    text_width = width - 44 - left
+
+    label = f"The Den #{item.num}"
+    if is_page:
+        label = "The Den · newest"
+    elif item.is_video:
+        label += " · video"
+    _, label_font = fit_text(label, text_width - 44, 1, range(46, 20, -2))
+    label_height = 66
+
+    # The biggest title that leaves room for the whole blurb. Title only if none does.
+    blurb_lines, blurb_font = fit_text(item.blurb, text_width, 5, range(42, 32, -2))
+    blurb_step = round(blurb_font.size * 1.14)
+    title_gap, blurb_gap = 22, 24
+    blurb_height = blurb_gap + blurb_step * len(blurb_lines) if blurb_lines else 0
+    for size in range(136, 54, -4):
+        title_lines, title_font = fit_text(
+            item.name, text_width, 4, range(size, 54, -4)
+        )
+        title_step = round(title_font.size * 0.98)
+        total = label_height + title_gap + title_step * len(title_lines) + blurb_height
+        if total <= height - 2 * pad:
+            break
+    else:
+        blurb_lines = []
+        total -= blurb_height
+
+    y = (height - total) // 2
+    label_width = round(label_font.getlength(label)) + 44
+    card.paste(
+        CARD_BROWN,
+        (left, y),
+        smooth_mask((label_width, label_height), "box", radius=16),
+    )
+    draw.text(
+        (left + label_width // 2, y + label_height // 2),
+        label,
+        font=label_font,
+        fill=CARD_CREAM,
+        anchor="mm",
+    )
+    y += label_height + title_gap
+    for line in title_lines:
+        draw.text(
+            (left, y + title_step // 2),
+            line,
+            font=title_font,
+            fill=CARD_BROWN,
+            anchor="lm",
+            stroke_width=title_font.size // 40,
+            stroke_fill=CARD_BROWN,
+        )
+        y += title_step
+    y += blurb_gap
+    for line in blurb_lines:
+        draw.text(
+            (left, y + blurb_step // 2),
+            line,
+            font=blurb_font,
+            fill=CARD_BROWN_SOFT,
+            anchor="lm",
+        )
+        y += blurb_step
+
+    out = io.BytesIO()
+    card.save(out, "JPEG", quality=88, optimize=True)
+    return out.getvalue()
+
+
+# --- Previews and HTML -------------------------------------------------------
+
+
+def public_base_url(request: Request) -> str:
+    """Where chat apps can reach this service. Local runs keep their own address."""
+    host = request.url.hostname or ""
+    if host.endswith(".modal.run"):
+        return f"https://{host}"  # TLS ends at Modal's proxy, so ignore the scheme
+    if host == "127.0.0.1" or "." not in host:
+        return str(request.base_url).rstrip("/")
+    return PUBLIC_BASE_URL
+
+
+def get_link_preview(
+    page: str, anchor: Optional[str], base_url: str = PUBLIC_BASE_URL
+) -> LinkPreview:
+    """Title, text and picture for a link. Every endpoint gets them here."""
+    den_preview = get_den_preview(page, anchor, base_url)
+    if den_preview:
+        return den_preview
+
+    url = f"https://idvork.in/{page}"
+    # Use section-specific image if available, otherwise page-level og:image
+    section_image = get_section_image_from_url(url, anchor)
+    return LinkPreview(
+        title=generate_title(page, anchor),
+        description=get_preview_text_from_url(url, anchor) or "Description Ignored",
+        image=section_image or get_preview_image_from_url(url),
+        image_source="Section image" if section_image else "Page-level og:image",
+    )
+
+
+def js_string(text: str) -> str:
+    """Quote text as a JavaScript string that is safe inside a <script> element."""
+    return json.dumps(text).replace("<", "\\u003c")
+
+
+def get_html_for_redirect_simple(
+    preview: LinkPreview, page: str, anchor: Optional[str]
+) -> str:
+    """Simplified HTML generation without legacy remapping"""
     # Build the redirect URL
     # Always include # for backwards compatibility
-    redirect_url = f"https://idvork.in/{page}#{anchor if anchor else ''}"
+    raw_redirect_url = f"https://idvork.in/{page}#{anchor if anchor else ''}"
+
+    title = html_lib.escape(preview.title)
+    description = html_lib.escape(preview.description)
+    preview_image = html_lib.escape(preview.image)
+    redirect_url = html_lib.escape(raw_redirect_url)
+    card_tags = ""
+    if preview.is_card:
+        card_tags = f"""
+    <meta property="og:image:width" content="{CARD_SIZE[0]}" />
+    <meta property="og:image:height" content="{CARD_SIZE[1]}" />
+    <meta name="twitter:card" content="summary_large_image" />"""
 
     html = f"""
 <!DOCTYPE html>
@@ -363,7 +766,7 @@ def get_html_for_redirect_simple(title, page, anchor):
     <meta property="og:url" content="{redirect_url}" />
     <meta property="og:description" content="{description}" />
     <meta name="description" content="{description}" />
-    <meta property="og:image" content="{preview_image}" />
+    <meta property="og:image" content="{preview_image}" />{card_tags}
 
     <!-- Icons -->
     <link rel="apple-touch-icon" sizes="180x180"
@@ -373,7 +776,7 @@ def get_html_for_redirect_simple(title, page, anchor):
 </head>
 <body>
     <script>
-        window.location.href = "{redirect_url}";
+        window.location.href = {js_string(raw_redirect_url)};
     </script>
     Redirecting to: {redirect_url}
 </body>
@@ -384,60 +787,21 @@ def get_html_for_redirect_simple(title, page, anchor):
 
 # Keep the old function for backwards compatibility but simplified
 def get_html_for_redirect(param1, param2):
-    title, page, anchor = param_remap_legacy(param1, param2)
-
-    # Always fetch preview text for description
-    description = "Description Ignored"
-    preview_text = get_preview_text_from_url(f"https://idvork.in/{page}", anchor)
-    if preview_text:
-        description = preview_text
-
-    preview_image = get_preview_image_from_url(f"https://idvork.in/{page}")
-
-    html = f"""
-<!DOCTYPE html>
-<html>
-<head>
-    <meta charset="utf-8">
-    <meta name="viewport" content="width=device-width, initial-scale=1, shrink-to-fit=no">
-    <!-- Open Graph
-        https://stackoverflow.com/questions/19778620/provide-an-image-for-whatsapp-link-sharing
-    -->
-    <meta property="og:title" content="{title}" />
-    <meta property="og:url" content="https://idvork.in/{page}#{anchor}" />
-    <meta property="og:description" content="{description}" />
-    <meta name="description" content="{description}" />
-    <meta property="og:image"
-        content="{preview_image}" />
-
-<!-- Icons -->
-    <link rel="apple-touch-icon" sizes="180x180"
-    href="https://github.com/idvorkin/blob/raw/master/idvorkin-bunny-ears-ar-2020-180-180.png" />
-    <link rel="icon" type="image/png" sizes="32x32"
-    href="https://github.com/idvorkin/blob/raw/master/idvorkin-bunny-ears-ar-2020-32-32.png" />
-</head>
-<body>
-    <script>
-        window.location.href = "https://idvork.in/{page}#{anchor}";
-    </script>
-    Redirector:
-        - Param1:    {param1},
-        - Param2: {param2}
-        - Title: {title},
-        - Page: {page},
-        - Anchor: {anchor}
-        - Image: {preview_image}
-</body>
-</html>
-"""
-    return html
+    _, page, anchor = param_remap_legacy(param1, param2)
+    page = canonical_page(page)
+    return get_html_for_redirect_simple(get_link_preview(page, anchor), page, anchor)
 
 
 web_app = FastAPI()
 app = App("igor-blog")  # Note: prior to April 2024, "app" was called "stub"
 
-default_image = Image.debian_slim(python_version="3.10").pip_install(
-    ["icecream", "httpx", "requests", "beautifulsoup4", "fastapi"]
+default_image = (
+    ModalImage.debian_slim(python_version="3.10")
+    .pip_install(
+        ["icecream", "httpx", "requests", "beautifulsoup4", "fastapi", "pillow"]
+    )
+    # The container runs this file from /root, so FONT_PATH resolves there too.
+    .add_local_dir(FONT_PATH.parent, "/root/fonts")
 )
 
 
@@ -477,8 +841,14 @@ async def get_preview(request: Request, full_path: str):
             page = "manager-book"
             anchor = None
 
+    page = canonical_page(page)
+
     # Fetch the preview text
-    preview_text = get_preview_text_from_url(f"https://idvork.in/{page}", anchor)
+    den_preview = get_den_preview(page, anchor, public_base_url(request))
+    if den_preview:
+        preview_text = den_preview.description
+    else:
+        preview_text = get_preview_text_from_url(f"https://idvork.in/{page}", anchor)
 
     # Build tinyurl with query parameter for the path
     if anchor:
@@ -531,19 +901,13 @@ async def preview_og(request: Request, full_path: str):
             page = "manager-book"
             anchor = None
 
-    title = generate_title(page, anchor)
-    description = "Description Ignored"
-    preview_text = get_preview_text_from_url(f"https://idvork.in/{page}", anchor)
-    if preview_text:
-        description = preview_text
-
-    section_image = get_section_image_from_url(f"https://idvork.in/{page}", anchor)
-    preview_image = (
-        section_image
-        if section_image
-        else get_preview_image_from_url(f"https://idvork.in/{page}")
-    )
-    redirect_url = f"https://idvork.in/{page}#{anchor if anchor else ''}"
+    page = canonical_page(page)
+    preview = get_link_preview(page, anchor, public_base_url(request))
+    title = html_lib.escape(preview.title)
+    description = html_lib.escape(preview.description)
+    preview_image = html_lib.escape(preview.image)
+    raw_redirect_url = f"https://idvork.in/{page}#{anchor if anchor else ''}"
+    redirect_url = html_lib.escape(raw_redirect_url)
 
     # Build tinyurl for sharing
     if anchor:
@@ -641,7 +1005,7 @@ async def preview_og(request: Request, full_path: str):
             <dt>og:description</dt><dd>{description}</dd>
             <dt>og:image</dt><dd>{preview_image}</dd>
             <dt>og:url</dt><dd>{redirect_url}</dd>
-            <dt>Image source</dt><dd>{"Section image" if section_image else "Page-level og:image"}</dd>
+            <dt>Image source</dt><dd>{preview.image_source}</dd>
             <dt>Share URL (tinyurl)</dt><dd><a href="{tinyurl}">{tinyurl}</a></dd>
         </dl>
     </div>
@@ -746,13 +1110,36 @@ async def preview_og(request: Request, full_path: str):
                 warnEl.style.display = 'block';
             }}
         }};
-        img.src = '{preview_image}';
+        img.src = {js_string(preview.image)};
     }})();
     </script>
 </body>
 </html>
 """
     return HTMLResponse(content=html, status_code=200)
+
+
+@web_app.get("/den-card/{name}")
+async def den_card(name: str):
+    """The 1200x630 picture for a Den link: strip-28.jpg, play-28.jpg, page-29.jpg."""
+    kind, _, num = name.removesuffix(".jpg").partition("-")
+    item = None
+    try:
+        den = load_den()
+        if den:
+            # page-N keeps showing strip N after N+1 is out: chat apps cache by URL.
+            item = den.items.get(f"{'play' if kind == 'play' else 'strip'}-{num}")
+            item = item or den.newest
+            jpeg = render_den_card(item, is_page=kind == "page")
+            return Response(
+                content=jpeg,
+                media_type="image/jpeg",
+                headers={"Cache-Control": "public, max-age=3600"},
+            )
+    except Exception as e:
+        ic(f"Error making Den card {name}: {e}")
+    # Plain picture beats no picture.
+    return RedirectResponse(item.image if item else DEFAULT_PREVIEW_IMAGE, 302)
 
 
 @web_app.get("/{full_path:path}")
@@ -788,9 +1175,7 @@ async def read_all(request: Request, full_path: str):
             page = "manager-book"
             anchor = None
 
-    # Generate title from page and anchor
-    title = generate_title(page, anchor)
-
-    # Generate the HTML with the simplified parameters
-    html_content = get_html_for_redirect_simple(title, page, anchor)
+    page = canonical_page(page)
+    preview = get_link_preview(page, anchor, public_base_url(request))
+    html_content = get_html_for_redirect_simple(preview, page, anchor)
     return HTMLResponse(content=html_content, status_code=200)

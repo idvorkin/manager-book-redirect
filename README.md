@@ -36,6 +36,20 @@ When you share a link with an anchor (e.g., `/manager-book/managing-and-developi
 For example, `managing-and-developing-people` contains a career conversation image — verify it at:
 [tinyurl.com/igor-blog-preview?path=manager-book%23managing-and-developing-people](https://tinyurl.com/igor-blog-preview?path=manager-book%23managing-and-developing-people)
 
+### The Den: strips and videos
+
+Links to [The Den](https://idvork.in/the-den), the comic page, get a 1200x630 card: the whole strip next to its title, since chat apps crop square pictures and cut off the speech bubbles.
+
+![Card for a Den video](docs/den-card.jpg)
+
+| Link                                             | Preview                                              |
+| ------------------------------------------------ | ---------------------------------------------------- |
+| `the-den#strip-28` (or the strip's heading)      | That strip, its title and blurb                      |
+| `the-den#play-28`                                | The video's poster with a play mark, title and blurb |
+| `the-den`, or a strip number that does not exist | The newest strip, with the page's title and intro    |
+
+Titles, blurbs and pictures are read from the live page, so a new strip needs no deploy. Cards are drawn on request at `/den-card/strip-28.jpg`, `/den-card/play-28.jpg` and `/den-card/page-29.jpg`. If a card can't be drawn, that address redirects to the plain picture. The font is Patrick Hand SC, in `fonts/` with its SIL Open Font License.
+
 ### Preview text API
 
 ```
