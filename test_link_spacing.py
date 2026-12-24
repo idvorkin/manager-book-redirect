@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Test that links are properly spaced when extracted for og:description"""
 
-from modal_redirect import get_preview_text_from_url
+from modal_redirect import get_preview_text_from_url, page_cache
 from unittest.mock import patch, Mock
 from bs4 import BeautifulSoup
 
@@ -9,6 +9,9 @@ from bs4 import BeautifulSoup
 def test_link_spacing_in_preview_text():
     """Test that links have proper spacing when extracted"""
     
+    # Both tests use the same address, so don't read the other one's page
+    page_cache.clear()
+
     # Mock HTML with links that need spacing
     mock_html = """
     <html>
@@ -43,6 +46,9 @@ def test_link_spacing_in_preview_text():
 def test_link_spacing_with_anchor():
     """Test that links have proper spacing when extracting from anchor section"""
     
+    # Both tests use the same address, so don't read the other one's page
+    page_cache.clear()
+
     # Mock HTML with an anchor section containing links
     mock_html = """
     <html>
