@@ -2,17 +2,19 @@
 @startuml
 autonumber
 actor "Browser\n(Chrome)" as browser
-participant "Azure function \n(https://idvorkin.azurewebsites.net)" as azure_function
+participant "Modal service \n(https://idvorkin--igor-blog-fastapi-app.modal.run)" as modal_service
 participant "Jekyll blog \n (https://idvork.in/page#topic)" as the_manager_book
-browser -> azure_function: https://idvorkin.azurewebsites.net/page/topic
-activate azure_function
-note right
- get path and convert it to anchor and title. e.g:
-    title =  "Topic (page)"
+browser -> modal_service: https://idvorkin--igor-blog-fastapi-app.modal.run/page/topic
+activate modal_service
+modal_service -> the_manager_book: https://idvork.in/page (cached for 15 minutes)
+modal_service <-- the_manager_book: HTML
+note right of modal_service
+ read the title, description and image of the topic. e.g:
+    title =  "Topic heading (Page)"
     redirect = "https://idvork.in/page#topic"
 end note
-browser <-- azure_function: HTML {title=...,redirect=...}
-destroy azure_function
+browser <-- modal_service: HTML {og:title=...,og:description=...,og:image=...,redirect=...}
+destroy modal_service
 browser --> the_manager_book: https://idvork.in/page
 browser --> the_manager_book: Scroll to #topic
 

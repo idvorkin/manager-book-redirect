@@ -56,7 +56,7 @@ Titles, blurbs and pictures are read from the live page, so a new strip needs no
 https://idvorkin--igor-blog-fastapi-app.modal.run/preview_text/{page}/{anchor}
 ```
 
-Returns scraped preview text as JSON (or plain text with `Accept: text/plain`).
+Returns scraped preview text as JSON (or plain text with `?text_only=true`).
 
 ---
 
