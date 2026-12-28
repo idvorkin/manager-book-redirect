@@ -8,6 +8,7 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta
 from functools import lru_cache
 from pathlib import Path
+from threading import Lock
 
 # import asyncio
 from typing import Dict, List, Optional, Tuple
@@ -32,6 +33,7 @@ DEFAULT_PREVIEW_IMAGE = "https://github.com/idvorkin/blob/raw/master/idvorkin-bu
 ALLOWED_DOMAINS = ["idvork.in", "www.idvork.in"]
 REQUEST_TIMEOUT = 5
 CACHE_TTL_MINUTES = 15  # Cache pages for 15 minutes
+CACHE_MAX_PAGES = 200
 PUBLIC_BASE_URL = "https://idvorkin--igor-blog-fastapi-app.modal.run"
 
 # The Den (https://idvork.in/the-den), the comic page. See "The Den" below.
@@ -43,6 +45,8 @@ DEN_MAX_IMAGE_PIXELS = 25_000_000
 
 # Cache for webpage HTML: key = url, value = (html_content, expiry_time)
 page_cache: Dict[str, Tuple[str, datetime]] = {}
+# Requests run in several threads
+page_cache_lock = Lock()
 
 
 # Helper functions
@@ -85,16 +89,16 @@ def fetch_cached_html(url: str) -> Optional[str]:
     if not validate_url(url):
         return None
 
+    # The blog is static, so a query never changes the page. Dropping it keeps one
+    # cache entry per page.
+    url = urllib.parse.urlsplit(url)._replace(query="", fragment="").geturl()
+
     # Check cache first
     now = datetime.now()
-    if url in page_cache:
-        cached_html, expiry_time = page_cache[url]
-        if now < expiry_time:
-            # Cache hit - return cached HTML
-            return cached_html
-        else:
-            # Cache expired - remove it
-            del page_cache[url]
+    with page_cache_lock:
+        cached_html, expiry_time = page_cache.get(url, (None, now))
+    if now < expiry_time:
+        return cached_html
 
     # Cache miss or expired - fetch from URL
     try:
@@ -104,7 +108,11 @@ def fetch_cached_html(url: str) -> Optional[str]:
 
         # Cache the result for future use
         expiry_time = now + timedelta(minutes=CACHE_TTL_MINUTES)
-        page_cache[url] = (html, expiry_time)
+        with page_cache_lock:
+            page_cache.pop(url, None)  # so a refreshed page counts as the newest
+            page_cache[url] = (html, expiry_time)
+            while len(page_cache) > CACHE_MAX_PAGES:
+                del page_cache[next(iter(page_cache))]
 
         return html
     except requests.RequestException:
@@ -153,20 +161,16 @@ def param_remap_legacy(param1, param2):
 
 def get_preview_image_from_url(url: str) -> str:
     """Fetch the preview image from a URL"""
-    if not validate_url(url):
+    html = fetch_cached_html(url)
+    if not html:
         return DEFAULT_PREVIEW_IMAGE
 
     try:
-        r = requests.get(url, timeout=REQUEST_TIMEOUT)
-        r.raise_for_status()
-        html = r.text
         soup = BeautifulSoup(html, "html.parser")
 
         image = soup.find("meta", property="og:image")
         if image and image.get("content"):
             return _resolve_image_url(image["content"], url)
-    except requests.RequestException as e:
-        ic(f"Request error getting preview image from {url}: {e}")
     except Exception as e:
         ic(f"Unexpected error getting preview image from {url}: {e}")
 
@@ -812,8 +816,12 @@ def fastapi_app():
     return web_app
 
 
+# The handlers are plain functions, so FastAPI runs each in a thread. They wait on
+# the blog, and in an async function that would hold up every other request.
+
+
 @web_app.get("/preview_text/{full_path:path}")
-async def get_preview(request: Request, full_path: str):
+def get_preview(request: Request, full_path: str):
     """API endpoint to get just the preview text for a given page/anchor"""
     # Check for path query parameter first
     path_param = request.query_params.get("path")
@@ -875,7 +883,7 @@ async def get_preview(request: Request, full_path: str):
 
 
 @web_app.get("/preview/{full_path:path}")
-async def preview_og(request: Request, full_path: str):
+def preview_og(request: Request, full_path: str):
     """Show a visual preview of how the link will appear across different platforms."""
     # Parse path the same way as the redirect endpoint
     path_param = request.query_params.get("path")
@@ -1120,7 +1128,7 @@ async def preview_og(request: Request, full_path: str):
 
 
 @web_app.get("/den-card/{name}")
-async def den_card(name: str):
+def den_card(name: str):
     """The 1200x630 picture for a Den link: strip-28.jpg, play-28.jpg, page-29.jpg."""
     kind, _, num = name.removesuffix(".jpg").partition("-")
     item = None
@@ -1143,7 +1151,7 @@ async def den_card(name: str):
 
 
 @web_app.get("/{full_path:path}")
-async def read_all(request: Request, full_path: str):
+def read_all(request: Request, full_path: str):
     # Check for path query parameter first
     path_param = request.query_params.get("path")
 

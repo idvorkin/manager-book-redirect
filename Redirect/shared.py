@@ -1,3 +1,5 @@
+import html as html_lib
+import json
 import urllib.parse
 from typing import Optional
 
@@ -161,6 +163,23 @@ def get_html_for_redirect(param1, param2):
 
     preview_image = get_preview_image_from_url(f"https://idvork.in/{page}")
 
+    # Everything below comes from the request or from the blog page
+    redirect_url = f"https://idvork.in/{page}#{anchor}"
+    redirect_js = json.dumps(redirect_url).replace("<", "\\u003c")
+    title, page, anchor, description, preview_image, redirect_url, param1, param2 = (
+        html_lib.escape(str(value))
+        for value in (
+            title,
+            page,
+            anchor,
+            description,
+            preview_image,
+            redirect_url,
+            param1,
+            param2,
+        )
+    )
+
     html = f"""
 <!DOCTYPE html>
 <html>
@@ -171,7 +190,7 @@ def get_html_for_redirect(param1, param2):
         https://stackoverflow.com/questions/19778620/provide-an-image-for-whatsapp-link-sharing
     -->
     <meta property="og:title" content="{title}" />
-    <meta property="og:url" content="https://idvork.in/{page}#{anchor}" />
+    <meta property="og:url" content="{redirect_url}" />
     <meta property="og:description" content="{description}" />
     <meta name="description" content="{description}" />
     <meta property="og:image"
@@ -185,7 +204,7 @@ def get_html_for_redirect(param1, param2):
 </head>
 <body>
     <script>
-        window.location.href = "https://idvork.in/{page}#{anchor}";
+        window.location.href = {redirect_js};
     </script>
     Redirector:
         - Param1:    {param1},
